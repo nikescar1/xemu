@@ -852,7 +852,23 @@ static void gl_render_frame(struct xemu_console *scon)
     xemu_main_loop_unlock();
 
     xemu_hud_render();
-    glFinish();
+
+    /*
+     * No glFinish() here. It used to drain the entire GPU pipeline once per
+     * frame, which serializes CPU and GPU: the CPU idles while the GPU drains,
+     * then the GPU starves while the next frame is built.
+     *
+     * It is not needed to protect the framebuffer texture. The only waiter on
+     * nv2a_release_framebuffer_surface() is the renderer teardown path in
+     * pgraph_process_pending(), which is a renderer switch, not a per-frame
+     * event, and which already serializes against this thread via
+     * renderer_lock. Ordinary frame-to-frame reuse of the texture never
+     * consults that flag. Deleting a GL object with commands still pending is
+     * defined behavior: the name is freed but storage lives until the commands
+     * that reference it retire.
+     *
+     * SDL_GL_SwapWindow() below flushes this context's commands.
+     */
 
     if (release_surface_texture) {
         xemu_main_loop_lock();
