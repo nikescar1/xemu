@@ -232,8 +232,22 @@ void lru_visit_active(Lru *lru, LruNodeVisitorFunc visitor_func, void *opaque)
 {
 	LruNode *iter, *iter_next;
 
-	for (unsigned int bin = 0; bin < LRU_NUM_BINS; bin++) {
-		QTAILQ_FOREACH_SAFE(iter, &lru->bins[bin], next_bin, iter_next) {
+	/*
+	 * Every node, in use or free, is linked into the global list; in-use nodes
+	 * are additionally linked into their hash bin. Walking the global list and
+	 * filtering therefore visits exactly the same set as scanning every bin,
+	 * but costs O(nodes) instead of O(LRU_NUM_BINS).
+	 *
+	 * That distinction matters: the bin array is 65536 heads, a megabyte of
+	 * pointers, while the caches that use this hold a few hundred to a couple
+	 * thousand nodes. This is reached per texture bind whenever a texture's
+	 * pages test dirty, so the old scan evicted far more cache than the work
+	 * it was doing justified.
+	 *
+	 * Visit order is no longer bin order. No caller depends on ordering.
+	 */
+	QTAILQ_FOREACH_SAFE(iter, &lru->global, next_global, iter_next) {
+		if (lru_is_node_in_use(lru, iter)) {
 			visitor_func(lru, iter, opaque);
 		}
 	}
