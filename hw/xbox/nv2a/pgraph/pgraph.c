@@ -522,6 +522,21 @@ static void pgraph_method_log(unsigned int subchannel,
     static unsigned int last = 0;
     static unsigned int count = 0;
 
+    /*
+     * This runs for every method the guest pushes, which makes it the hottest
+     * path in the pushbuffer parser. Both tracepoints below are normally
+     * disabled, yet the method table lookup and the trace argument setup ran
+     * regardless. Bail out early when nothing is listening, still maintaining
+     * the run-length state so that enabling tracing at runtime reports sensible
+     * repeat counts.
+     */
+    if (!trace_event_get_state_backends(TRACE_NV2A_PGRAPH_METHOD) &&
+        !trace_event_get_state_backends(TRACE_NV2A_PGRAPH_METHOD_ABBREV)) {
+        count = (method == last) ? count + 1 : 0;
+        last = method;
+        return;
+    }
+
     if (last == NV097_ARRAY_ELEMENT16 && method != last) {
         method_name = "NV097_ARRAY_ELEMENT16";
         trace_nv2a_pgraph_method_abbrev(subchannel, graphics_class, last,
