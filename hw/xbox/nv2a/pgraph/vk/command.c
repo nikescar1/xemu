@@ -99,21 +99,42 @@ void pgraph_vk_end_single_time_commands(PGRAPHState *pg, VkCommandBuffer cmd)
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd,
     };
-    VK_CHECK(vkQueueSubmit(r->queue, 1, &submit_info, VK_NULL_HANDLE));
+    /*
+     * Wait on a fence for this submission rather than vkQueueWaitIdle, which
+     * drains the entire queue including unrelated draw work already in flight.
+     * This runs on every texture upload and every surface transfer.
+     */
+    VK_CHECK(vkResetFences(r->device, 1, &r->aux_command_buffer_fence));
+    VK_CHECK(vkQueueSubmit(r->queue, 1, &submit_info,
+                           r->aux_command_buffer_fence));
     nv2a_profile_inc_counter(NV2A_PROF_QUEUE_SUBMIT_AUX);
-    VK_CHECK(vkQueueWaitIdle(r->queue));
+    VK_CHECK(vkWaitForFences(r->device, 1, &r->aux_command_buffer_fence,
+                             VK_TRUE, UINT64_MAX));
 
     r->in_aux_command_buffer = false;
 }
 
 void pgraph_vk_init_command_buffers(PGRAPHState *pg)
 {
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
     create_command_pool(pg);
     create_command_buffers(pg);
+
+    VkFenceCreateInfo fence_info = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    };
+    VK_CHECK(vkCreateFence(r->device, &fence_info, NULL,
+                           &r->aux_command_buffer_fence));
 }
 
 void pgraph_vk_finalize_command_buffers(PGRAPHState *pg)
 {
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    vkDestroyFence(r->device, r->aux_command_buffer_fence, NULL);
+    r->aux_command_buffer_fence = VK_NULL_HANDLE;
+
     destroy_command_buffers(pg);
     destroy_command_pool(pg);
 }

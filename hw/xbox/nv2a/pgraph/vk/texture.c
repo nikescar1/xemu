@@ -1043,6 +1043,16 @@ static void set_texture_label(PGRAPHState *pg, TextureBinding *texture)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
+    /*
+     * Labels are only observable when the debug utils extension is in use,
+     * which requires validation layers to be enabled. Bail out first so that
+     * ordinary runs do not format a string and hand it to VMA on every texture
+     * cache miss.
+     */
+    if (!r->debug_utils_extension_enabled) {
+        return;
+    }
+
     g_autofree gchar *label = g_strdup_printf(
         "Texture %" HWADDR_PRIx "h fmt:%02xh %dx%dx%d lvls:%d",
         texture->key.texture_vram_offset, texture->key.state.color_format,
@@ -1056,9 +1066,7 @@ static void set_texture_label(PGRAPHState *pg, TextureBinding *texture)
         .pObjectName = label,
     };
 
-    if (r->debug_utils_extension_enabled) {
-        vkSetDebugUtilsObjectNameEXT(r->device, &name_info);
-    }
+    vkSetDebugUtilsObjectNameEXT(r->device, &name_info);
     vmaSetAllocationName(r->allocator, texture->allocation, label);
 }
 

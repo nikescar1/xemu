@@ -283,6 +283,23 @@ typedef struct PGRAPHVkDisplayState {
         VkSampler sampler;
     } pvideo;
 
+    /*
+     * Cached push constant indices. uniform_index() is a linear scan comparing
+     * names, and these were resolved on every presented frame. Keyed on the
+     * layout so the cache is rebuilt if the shader is recreated.
+     */
+    struct {
+        const ShaderUniformLayout *layout;
+        int display_size;
+        int line_offset;
+        int pvideo_enable;
+        int pvideo_color_key_enable;
+        int pvideo_color_key;
+        int pvideo_in_pos;
+        int pvideo_pos;
+        int pvideo_scale;
+    } uniform_idx;
+
     int width, height;
     int draw_time;
 
@@ -347,6 +364,7 @@ typedef struct PGRAPHVkState {
     uint32_t submit_count;
 
     VkCommandBuffer aux_command_buffer;
+    VkFence aux_command_buffer_fence;
     bool in_aux_command_buffer;
 
     VkFramebuffer framebuffers[50];
