@@ -120,6 +120,9 @@ typedef struct MCPXAPUState {
         int16_t frame_buf[256][2]; // 1 EP frame (0x400 bytes)
         SDL_AudioStream *stream;
         int queued_bytes_low, queued_bytes_high;
+        /* Last volume_limit the stream gain was computed from. */
+        float applied_volume_limit;
+        bool gain_valid;
     } monitor;
 } MCPXAPUState;
 

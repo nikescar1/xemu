@@ -74,8 +74,20 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     }
 
     if (d->monitor.stream) {
-        float vu = pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);
-        SDL_SetAudioStreamGain(d->monitor.stream, vu);
+        /*
+         * The gain curve only depends on a setting the user rarely changes, so
+         * recompute and re-apply it only when it actually moves rather than
+         * running a pow() and an SDL call for every output frame.
+         */
+        float limit = g_config.audio.volume_limit;
+        if (!d->monitor.gain_valid ||
+            limit != d->monitor.applied_volume_limit) {
+            float vu = powf(fmaxf(0.0f, fminf(limit, 1.0f)), (float)M_E);
+            SDL_SetAudioStreamGain(d->monitor.stream, vu);
+            d->monitor.applied_volume_limit = limit;
+            d->monitor.gain_valid = true;
+        }
+
         SDL_PutAudioStreamData(d->monitor.stream, d->monitor.frame_buf,
                             sizeof(d->monitor.frame_buf));
     }
