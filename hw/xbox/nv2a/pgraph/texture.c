@@ -140,6 +140,22 @@ hwaddr pgraph_get_texture_palette_phys_addr_length(PGRAPHState *pg, int texture_
     return palette_data - d->vram_ptr;
 }
 
+TextureShape pgraph_get_texture_shape_cached(PGRAPHState *pg, int texture_idx,
+                                             size_t *length)
+{
+    if (pg->texture_dirty[texture_idx] ||
+        !pg->texture_shape_valid[texture_idx]) {
+        pg->texture_shape_cache[texture_idx] =
+            pgraph_get_texture_shape(pg, texture_idx);
+        pg->texture_length_cache[texture_idx] = pgraph_get_texture_length(
+            pg, &pg->texture_shape_cache[texture_idx]);
+        pg->texture_shape_valid[texture_idx] = true;
+    }
+
+    *length = pg->texture_length_cache[texture_idx];
+    return pg->texture_shape_cache[texture_idx];
+}
+
 size_t pgraph_get_texture_length(PGRAPHState *pg, TextureShape *shape)
 {
     BasicColorFormatInfo f = kelvin_color_format_info_map[shape->color_format];

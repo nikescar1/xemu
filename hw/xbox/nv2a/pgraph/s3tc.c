@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "s3tc.h"
 
 static void decode_bc1_colors(uint16_t c0, uint16_t c1, uint8_t r[4],
@@ -82,10 +83,14 @@ static void write_block_to_texture(uint8_t *converted_data, uint32_t indices,
             uint8_t index = (indices >> 2 * xy_index) & 0x03;
             uint8_t alpha_index = separate_alpha ? xy_index : index;
             uint8_t *p = converted_data + (z_plus_y_pos_factor + x) * 4;
-            *p++ = r[index];
-            *p++ = g[index];
-            *p++ = b[index];
-            *p++ = a[alpha_index];
+            /*
+             * One 32-bit store rather than four byte stores. The destination
+             * is always 4-byte aligned, and stl_le_p keeps the RGBA byte order
+             * correct on big-endian hosts.
+             */
+            stl_le_p(p, (uint32_t)r[index] | ((uint32_t)g[index] << 8) |
+                            ((uint32_t)b[index] << 16) |
+                            ((uint32_t)a[alpha_index] << 24));
         }
     }
 }
@@ -165,6 +170,37 @@ static void decompress_dxt5_block(const uint8_t block_data[16],
                            r, g, b, a, true);
 }
 
+typedef void (*S3TCBlockDecompressor)(const uint8_t *block_data,
+                                      uint8_t *converted_data, int i, int j,
+                                      int width, int height, int z_pos_factor);
+
+/*
+ * Resolve the per-block decompressor and its block stride once, instead of
+ * re-testing the format inside the innermost loop of every decode.
+ */
+static void s3tc_get_decompressor(enum S3TC_DECOMPRESS_FORMAT color_format,
+                                  S3TCBlockDecompressor *decompress_block,
+                                  size_t *block_size)
+{
+    switch (color_format) {
+    case S3TC_DECOMPRESS_FORMAT_DXT1:
+        *decompress_block = decompress_dxt1_block;
+        *block_size = 8;
+        return;
+    case S3TC_DECOMPRESS_FORMAT_DXT3:
+        *decompress_block = decompress_dxt3_block;
+        *block_size = 16;
+        return;
+    case S3TC_DECOMPRESS_FORMAT_DXT5:
+        *decompress_block = decompress_dxt5_block;
+        *block_size = 16;
+        return;
+    default:
+        assert(!"Invalid S3TC_DECOMPRESS_FORMAT");
+        abort();
+    }
+}
+
 uint8_t *s3tc_decompress_3d(enum S3TC_DECOMPRESS_FORMAT color_format,
                             const uint8_t *data, unsigned int width,
                             unsigned int height, unsigned int depth)
@@ -178,6 +214,11 @@ uint8_t *s3tc_decompress_3d(enum S3TC_DECOMPRESS_FORMAT color_format,
         num_blocks_y = physical_height/4,
         num_blocks_z = (depth + 3)/4;
     uint8_t *converted_data = (uint8_t*)g_malloc(width * height * depth * 4);
+
+    S3TCBlockDecompressor decompress_block;
+    size_t block_size;
+    s3tc_get_decompressor(color_format, &decompress_block, &block_size);
+
     int cur_depth = 0;
     int sub_block_index = 0;
     for (int k = 0; k < num_blocks_z; k++) {
@@ -187,18 +228,9 @@ uint8_t *s3tc_decompress_3d(enum S3TC_DECOMPRESS_FORMAT color_format,
             for (int i = 0; i < num_blocks_x; i++) {
                 for (int slice = 0; slice < block_depth; slice++) {
                     int z_pos_factor = (cur_depth + slice) * width * height;
-                    if (color_format == S3TC_DECOMPRESS_FORMAT_DXT1) {
-                        decompress_dxt1_block(data + 8 * sub_block_index, converted_data,
-                                              i, j, width, height, z_pos_factor);
-                    } else if (color_format == S3TC_DECOMPRESS_FORMAT_DXT3) {
-                        decompress_dxt3_block(data + 16 * sub_block_index, converted_data,
-                                              i, j, width, height, z_pos_factor);
-                    } else if (color_format == S3TC_DECOMPRESS_FORMAT_DXT5) {
-                        decompress_dxt5_block(data + 16 * sub_block_index, converted_data,
-                                              i, j, width, height, z_pos_factor);
-                    } else {
-                        assert(!"Invalid S3TC_DECOMPRESS_FORMAT");
-                    }
+                    decompress_block(data + block_size * sub_block_index,
+                                     converted_data, i, j, width, height,
+                                     z_pos_factor);
                     sub_block_index++;
                 }
             }
@@ -218,21 +250,16 @@ uint8_t *s3tc_decompress_2d(enum S3TC_DECOMPRESS_FORMAT color_format,
                  physical_height = (height + 3) & ~3;
     int num_blocks_x = physical_width / 4, num_blocks_y = physical_height / 4;
     uint8_t *converted_data = (uint8_t *)g_malloc(width * height * 4);
+
+    S3TCBlockDecompressor decompress_block;
+    size_t block_size;
+    s3tc_get_decompressor(color_format, &decompress_block, &block_size);
+
     for (int j = 0; j < num_blocks_y; j++) {
         for (int i = 0; i < num_blocks_x; i++) {
             int block_index = j * num_blocks_x + i;
-            if (color_format == S3TC_DECOMPRESS_FORMAT_DXT1) {
-                decompress_dxt1_block(data + 8 * block_index,
-                                      converted_data, i, j, width, height, 0);
-            } else if (color_format == S3TC_DECOMPRESS_FORMAT_DXT3) {
-                decompress_dxt3_block(data + 16 * block_index,
-                                      converted_data, i, j, width, height, 0);
-            } else if (color_format == S3TC_DECOMPRESS_FORMAT_DXT5) {
-                decompress_dxt5_block(data + 16 * block_index,
-                                      converted_data, i, j, width, height, 0);
-            } else {
-                assert(!"Invalid S3TC_DECOMPRESS_FORMAT");
-            }
+            decompress_block(data + block_size * block_index, converted_data, i,
+                             j, width, height, 0);
         }
     }
     return converted_data;

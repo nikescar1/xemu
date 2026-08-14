@@ -169,6 +169,16 @@ typedef struct PGRAPHState {
     hwaddr dma_a, dma_b;
     bool texture_dirty[NV2A_MAX_TEXTURES];
 
+    /*
+     * Cached results of pgraph_get_texture_shape()/_length(), which were
+     * recomputed per draw per stage before the dirty flag was even consulted.
+     * Invalidated by texture_dirty and by SET_SHADER_STAGE_PROGRAM, since the
+     * shape also depends on the global SHADERPROG register.
+     */
+    TextureShape texture_shape_cache[NV2A_MAX_TEXTURES];
+    size_t texture_length_cache[NV2A_MAX_TEXTURES];
+    bool texture_shape_valid[NV2A_MAX_TEXTURES];
+
     bool texture_matrix_enable[NV2A_MAX_TEXTURES];
 
     hwaddr dma_state;
@@ -240,6 +250,13 @@ typedef struct PGRAPHState {
     uint32_t regs_[0x2000];
     DECLARE_BITMAP(regs_dirty, 0x2000 / sizeof(uint32_t));
 
+    /*
+     * Subchannel whose context is currently mirrored into the CTX_SWITCH
+     * registers, or -1 when unknown. Lets pgraph_method() skip re-copying the
+     * mirror on every single method.
+     */
+    int last_ctx_subchannel;
+
     bool clearing; // FIXME: Internal
     bool waiting_for_nop;
     bool waiting_for_flip;
@@ -310,7 +327,12 @@ static inline void pgraph_reg_w(PGRAPHState *pg, unsigned int r, uint32_t v)
 {
     assert(r % 4 == 0);
     if (pg->regs_[r] != v) {
-        bitmap_set(pg->regs_dirty, r / sizeof(uint32_t), 1);
+        /*
+         * set_bit() is a small static inline; bitmap_set() is an out-of-line
+         * call with its own assert and loop, which is a lot of machinery to
+         * set a single bit on a path this hot.
+         */
+        set_bit(r / sizeof(uint32_t), pg->regs_dirty);
     }
     pg->regs_[r] = v;
 }

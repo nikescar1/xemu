@@ -1083,11 +1083,13 @@ static void create_texture(PGRAPHState *pg, int texture_idx)
 
     NV2AState *d = container_of(pg, NV2AState, pgraph);
     PGRAPHVkState *r = pg->vk_renderer_state;
-    TextureShape state = pgraph_get_texture_shape(pg, texture_idx); // FIXME: Check for pad issues
+    size_t texture_length;
+    // FIXME: Check for pad issues
+    TextureShape state =
+        pgraph_get_texture_shape_cached(pg, texture_idx, &texture_length);
     BasicColorFormatInfo f_basic = kelvin_color_format_info_map[state.color_format];
 
     const hwaddr texture_vram_offset = pgraph_get_texture_phys_addr(pg, texture_idx);
-    size_t texture_length = pgraph_get_texture_length(pg, &state);
     hwaddr texture_palette_vram_offset = 0;
     size_t texture_palette_data_size = 0;
 

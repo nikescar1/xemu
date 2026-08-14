@@ -64,6 +64,13 @@ hwaddr pgraph_get_texture_palette_phys_addr_length(PGRAPHState *pg, int texture_
 TextureShape pgraph_get_texture_shape(PGRAPHState *pg, int texture_idx);
 size_t pgraph_get_texture_length(PGRAPHState *pg, TextureShape *shape);
 
+/*
+ * Shape and length for a texture stage, recomputed only when the stage is
+ * dirty. Both renderers call this once per stage per draw.
+ */
+TextureShape pgraph_get_texture_shape_cached(PGRAPHState *pg, int texture_idx,
+                                             size_t *length);
+
 static inline float pgraph_convert_lod_bias_to_float(uint32_t lod_bias)
 {
     int sign_extended_bias = lod_bias;

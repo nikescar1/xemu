@@ -240,11 +240,10 @@ void pgraph_gl_bind_textures(NV2AState *d)
         if (filter & NV_PGRAPH_TEXFILTER0_GSIGNED) NV2A_UNIMPLEMENTED("NV_PGRAPH_TEXFILTER0_GSIGNED");
         if (filter & NV_PGRAPH_TEXFILTER0_BSIGNED) NV2A_UNIMPLEMENTED("NV_PGRAPH_TEXFILTER0_BSIGNED");
 
-        TextureShape state = pgraph_get_texture_shape(pg, i);
         hwaddr texture_vram_offset, palette_vram_offset;
         size_t length, palette_length;
 
-        length = pgraph_get_texture_length(pg, &state);
+        TextureShape state = pgraph_get_texture_shape_cached(pg, i, &length);
         texture_vram_offset = pgraph_get_texture_phys_addr(pg, i);
         palette_vram_offset = pgraph_get_texture_palette_phys_addr_length(pg, i, &palette_length);
 

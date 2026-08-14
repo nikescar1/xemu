@@ -90,6 +90,14 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
     qemu_mutex_lock(&d->pfifo.lock); // FIXME: Factor out fifo lock here
     qemu_mutex_lock(&pg->lock);
 
+    /*
+     * A direct write to the context cache invalidates the CTX_SWITCH mirror
+     * that pgraph_method() maintains lazily.
+     */
+    if (addr >= NV_PGRAPH_CTX_CACHE1 && addr < NV_PGRAPH_CTX_CACHE5 + 8 * 4) {
+        pg->last_ctx_subchannel = -1;
+    }
+
     switch (addr) {
     case NV_PGRAPH_INTR:
         pg->pending_interrupts &= ~val;
@@ -243,6 +251,7 @@ void pgraph_init(NV2AState *d)
         attribute->inline_buffer_populated = false;
     }
 
+    pg->last_ctx_subchannel = -1;
     pgraph_clear_dirty_reg_map(pg);
 }
 
@@ -669,17 +678,30 @@ int pgraph_method(NV2AState *d, unsigned int subchannel,
         pgraph_reg_w(pg, NV_PGRAPH_CTX_CACHE5 + subchannel * 4, ctx_5);
     }
 
+    /*
+     * Mirror the selected subchannel's cached context into CTX_SWITCH.
+     *
+     * The result is a pure function of the subchannel and the CTX_CACHE
+     * registers, so it only needs redoing when the subchannel changes, when
+     * NV_SET_OBJECT has just rewritten the cache above, or when the guest
+     * writes CTX_CACHE directly (pgraph_write() clears last_ctx_subchannel in
+     * that case). Previously this ran ten register accesses deep on every
+     * method the guest pushed.
+     */
     // is this right?
-    pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH1,
-                 pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE1 + subchannel * 4));
-    pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH2,
-                 pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE2 + subchannel * 4));
-    pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH3,
-                 pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE3 + subchannel * 4));
-    pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH4,
-                 pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE4 + subchannel * 4));
-    pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH5,
-                 pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE5 + subchannel * 4));
+    if (subchannel != pg->last_ctx_subchannel || method == NV_SET_OBJECT) {
+        pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH1,
+                     pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE1 + subchannel * 4));
+        pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH2,
+                     pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE2 + subchannel * 4));
+        pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH3,
+                     pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE3 + subchannel * 4));
+        pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH4,
+                     pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE4 + subchannel * 4));
+        pgraph_reg_w(pg, NV_PGRAPH_CTX_SWITCH5,
+                     pgraph_reg_r(pg, NV_PGRAPH_CTX_CACHE5 + subchannel * 4));
+        pg->last_ctx_subchannel = subchannel;
+    }
 
     uint32_t graphics_class = PG_GET_MASK(NV_PGRAPH_CTX_SWITCH1,
                                        NV_PGRAPH_CTX_SWITCH1_GRCLASS);
@@ -2977,6 +2999,11 @@ DEF_METHOD(NV097, SET_SHADOW_DEPTH_FUNC)
 DEF_METHOD(NV097, SET_SHADER_STAGE_PROGRAM)
 {
     pgraph_reg_w(pg, NV_PGRAPH_SHADERPROG, parameter);
+
+    /* Texture shape depends on this register, so drop the cached shapes. */
+    for (int i = 0; i < NV2A_MAX_TEXTURES; i++) {
+        pg->texture_shape_valid[i] = false;
+    }
 }
 
 DEF_METHOD(NV097, SET_DOT_RGBMAPPING)

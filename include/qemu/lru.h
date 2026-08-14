@@ -147,9 +147,17 @@ LruNode *lru_get_one_free(Lru *lru)
 {
 	LruNode *found;
 
-	QTAILQ_FOREACH_REVERSE(found, &lru->global, next_global) {
-		if (!lru_is_node_in_use(lru, found)) {
-			return found;
+	/*
+	 * Only scan for a free node when one can exist. On a warm cache every
+	 * node is in use, so this walk always ran to completion and then
+	 * lru_evict_one() walked the same list again -- two full traversals per
+	 * miss, over a list that reaches 50000 nodes for the shader module cache.
+	 */
+	if (lru->num_free > 0) {
+		QTAILQ_FOREACH_REVERSE(found, &lru->global, next_global) {
+			if (!lru_is_node_in_use(lru, found)) {
+				return found;
+			}
 		}
 	}
 
