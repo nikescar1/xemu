@@ -748,6 +748,29 @@ static void vblank_timer_callback(void *opaque)
     timer_mod_ns(vblank_timer, now + vblank_interval_ns);
 }
 
+/*
+ * Interval between presents when the display loop has to pace itself. Follows
+ * the display's refresh rate so high-refresh monitors are not capped, with a
+ * 60 Hz floor so the UI stays responsive on unusual or unreported modes.
+ */
+static int64_t get_present_interval_ns(struct xemu_console *scon)
+{
+    float hz = 60.0f;
+
+    if (scon->real_window) {
+        const SDL_DisplayMode *mode =
+            SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(scon->real_window));
+        if (mode && mode->refresh_rate > 0.0f) {
+            hz = mode->refresh_rate;
+        }
+    }
+    if (hz < 60.0f) {
+        hz = 60.0f;
+    }
+
+    return (int64_t)(1000000000.0f / hz);
+}
+
 static void *vblank_timer_thread(void *opaque)
 {
     struct xemu_console *scon = (struct xemu_console *)opaque;
@@ -1386,9 +1409,34 @@ int main(int argc, char **argv)
     xemu_main_loop_unlock();
 
     struct xemu_console *scon = &scon_list[0];
+    int64_t next_frame = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     while (!qatomic_read(&qemu_exiting)) {
+        int64_t frame_interval_ns = get_present_interval_ns(scon);
+        next_frame += frame_interval_ns;
+
         poll_events(scon);
         gl_render_frame(scon);
+
+        /*
+         * With vsync enabled SDL_GL_SwapWindow() already paces this loop, and
+         * sleeping on top of it would risk missing a vblank. With vsync
+         * disabled nothing throttles the loop at all, and it spins as fast as
+         * the host allows. That is not free: each iteration takes the BQL twice
+         * and makes nv2a_get_framebuffer_surface() perform a full synchronous
+         * rendezvous with the renderer thread, so a free-running display loop
+         * directly steals throughput from emulation.
+         */
+        if (!g_config.display.window.vsync) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            if (now < next_frame) {
+                SDL_DelayPrecise(next_frame - now);
+            } else if (now > next_frame + frame_interval_ns) {
+                /* More than a frame behind; resync rather than burst. */
+                next_frame = now;
+            }
+        } else {
+            next_frame = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        }
     }
     qemu_sem_post(&display_shutdown_sem);
     qemu_thread_join(&thread);
