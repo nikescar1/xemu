@@ -338,6 +338,40 @@ Recorded so this ground is not re-covered.
 - Release builds already use `-O2` plus ThinLTO and `x86-64-v3` on the main
   targets. The gaps were items 4, 5 and Windows arm64.
 
+## Tooling
+
+Three pieces, all in `scripts/`:
+
+- **`xemu-bench-run.py`** — runs xemu under the benchmark harness N times and
+  collects captures.
+- **`xemu-bench-compare.py`** — diffs two sets of captures, with Welch's t-test
+  so noise is not read as signal. See [BENCHMARKING.md](BENCHMARKING.md).
+- **`xemu-mcp-server.py`** — exposes the whole loop over MCP so an agent can run
+  it directly instead of a human relaying output by hand.
+
+The MCP server speaks stdio MCP using only the standard library, so there is
+nothing to install. Register it with:
+
+```sh
+claude mcp add xemu -- python3 /path/to/xemu/scripts/xemu-mcp-server.py
+```
+
+Point it at your own media with environment variables — `XEMU_BOOTROM`,
+`XEMU_FLASH`, `XEMU_HDD`, `XEMU_DVD`, plus `XEMU_XVFB=1` on a headless host.
+No images are bundled or fetched. The full list is in the server's docstring.
+
+Tools: `xemu_status`, `xemu_build`, `xemu_run`, `xemu_benchmark`,
+`xemu_compare`, `xemu_counters`, `xemu_read_log`, `xemu_list_logs`.
+
+That set closes the loop: change code, `xemu_build`, `xemu_run` to confirm it
+boots, `xemu_benchmark` on both branches, `xemu_compare` for the verdict, and
+`xemu_counters` to confirm a specific fix engaged — for example
+`SHADER_BIND_NOTDIRTY` becoming nonzero proves item 2 works.
+
+`xemu_read_log` and `xemu_list_logs` cover logs from your side: set
+`XEMU_INBOX` to a directory, drop a log in it, and the log can be read and
+grepped by name without pasting it.
+
 ## Environment notes
 
 Reproducing the build here required working around an egress policy that blocks
@@ -361,3 +395,7 @@ core. That is enough to exercise startup and the UI, not to benchmark.
   runs of the *same* binary as significant: it now uses Welch's t-test at
   p=0.05, requires three runs per side, and ignores sub-1% deltas.
   No before/after performance numbers collected yet — no guest available.
+- **2026-08-14** — Added `scripts/xemu-mcp-server.py`, a stdlib-only MCP server
+  exposing build/run/benchmark/compare/counter/log tools, so the iterate loop can
+  be driven directly. Protocol handshake, tool listing and every tool exercised
+  locally except the ones that need bootable media.

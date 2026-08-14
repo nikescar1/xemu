@@ -26,3 +26,6 @@ build.log
 /macos-libs/
 /macos-pkgs/
 /xemu.iconset/
+
+# Benchmark captures and run logs (scripts/xemu-bench-run.py, MCP server)
+/runs
