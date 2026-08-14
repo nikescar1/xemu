@@ -761,7 +761,15 @@ static void apply_uniform_updates(const UniformInfo *info, int *locs,
         }
     }
 
+    /*
+     * glGetError() forces a synchronization point with the driver. This
+     * function runs twice per draw, including on the not-dirty fast path, so
+     * the check is restricted to debug builds. Asserts are otherwise live in
+     * release builds: b_ndebug is never set.
+     */
+#if DEBUG_NV2A_GL
     assert(glGetError() == GL_NO_ERROR);
+#endif
 }
 
 // FIXME: Dirty tracking
