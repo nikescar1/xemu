@@ -43,6 +43,7 @@
 #include "system/runstate-action.h"
 #include "system/system.h"
 #include "xui/xemu-hud.h"
+#include "xemu-bench.h"
 #include "xemu-input.h"
 #include "xemu-settings.h"
 #include "xemu-snapshots.h"
@@ -863,6 +864,8 @@ static void gl_render_frame(struct xemu_console *scon)
     SDL_GL_SwapWindow(scon->real_window);
     assert(glGetError() == GL_NO_ERROR);
 
+    xemu_bench_host_frame();
+
     qatomic_set(&rendering, false);
 
 #if DEBUG_XEMU_C
@@ -1332,6 +1335,8 @@ int main(int argc, char **argv)
         exit(1);
     }
     atexit(xemu_settings_save);
+
+    xemu_bench_init();
 
 #ifdef _WIN32
     if (g_config.display.setup_nvidia_profile) {
