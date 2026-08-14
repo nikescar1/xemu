@@ -848,7 +848,14 @@ static void gl_render_frame(struct xemu_console *scon)
      */
     GLuint tex = nv2a_get_framebuffer_surface();
 
-    assert(glGetError() == GL_NO_ERROR);
+    /*
+     * glGetError() has a required side effect: it drains the GL error queue.
+     * Keep the call outside the assert so it still runs if NDEBUG is ever
+     * defined, which would otherwise let the queue grow unbounded.
+     */
+    GLenum gl_err = glGetError();
+    assert(gl_err == GL_NO_ERROR);
+    (void)gl_err;
 
     if (tex == 0) {
         xemu_main_loop_lock();
@@ -901,7 +908,9 @@ static void gl_render_frame(struct xemu_console *scon)
 
     nv2a_release_framebuffer_surface();
     SDL_GL_SwapWindow(scon->real_window);
-    assert(glGetError() == GL_NO_ERROR);
+    gl_err = glGetError();
+    assert(gl_err == GL_NO_ERROR);
+    (void)gl_err;
 
     xemu_bench_host_frame();
 
