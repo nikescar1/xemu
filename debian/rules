@@ -14,6 +14,23 @@ include /usr/share/dpkg/buildflags.mk
 
 libdir = /usr/lib/${DEB_HOST_MULTIARCH}
 
+# Build options for packaged builds.
+#
+# The release CI workflows export XEMU_BUILD_OPTIONS themselves, and `?=`
+# leaves an exported value alone. Builders that invoke d/rules directly -- most
+# importantly Launchpad, which builds the PPA straight from the source branch --
+# get no such export, and previously fell back to a plain -O2 build with the
+# default x86-64 baseline. These defaults keep those packages closer to the
+# official binaries.
+#
+# x86_version=2 (SSE4.2/POPCNT, Nehalem and later) rather than the 3 used by
+# the release workflows: a distro package should not require AVX2.
+#
+# LTO is deliberately not enabled here. It is a large increase in build-time
+# memory, and package builders are not guaranteed to have the headroom the CI
+# runners do. Add -Db_lto=true if your builders can take it.
+XEMU_BUILD_OPTIONS ?= -Dqom_cast_debug=false -Dtrace_backends=nop -Dx86_version=2
+
 ifeq ($(shell dpkg-vendor --derives-from Ubuntu && echo yes),yes)
 VENDOR := UBUNTU
 DEB_BUILD_PARALLEL = yes

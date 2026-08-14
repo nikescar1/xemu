@@ -67,6 +67,8 @@ jobs:
             -Db_thinlto_cache=true
             -Db_thinlto_cache_dir="$LTO_CACHE_DIR"
             -Dx86_version=3
+            -Dqom_cast_debug=false
+            -Dtrace_backends=nop
           )
           mkdir -p ${LTO_CACHE_DIR}
         fi
