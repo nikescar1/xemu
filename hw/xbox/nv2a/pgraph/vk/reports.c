@@ -97,8 +97,7 @@ void pgraph_vk_process_pending_reports_internal(NV2AState *d)
 
     if (r->num_queries_in_flight > 0) {
         size_t size_of_results = r->num_queries_in_flight * sizeof(uint64_t);
-        query_results = g_malloc_n(r->num_queries_in_flight,
-                                   sizeof(uint64_t)); // FIXME: Pre-allocate
+        query_results = g_malloc_n(r->num_queries_in_flight, sizeof(uint64_t));
         VkResult result;
         do {
             result = vkGetQueryPoolResults(

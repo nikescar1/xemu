@@ -67,6 +67,9 @@ static void destroy_pvideo_image(PGRAPHState *pg)
         d->pvideo.image = VK_NULL_HANDLE;
         d->pvideo.allocation = VK_NULL_HANDLE;
     }
+
+    d->pvideo.width = 0;
+    d->pvideo.height = 0;
 }
 
 static void create_pvideo_image(PGRAPHState *pg, int width, int height)
@@ -74,8 +77,16 @@ static void create_pvideo_image(PGRAPHState *pg, int width, int height)
     PGRAPHVkState *r = pg->vk_renderer_state;
     PGRAPHVkDisplayState *d = &r->display;
 
-    if (d->pvideo.image == VK_NULL_HANDLE || d->pvideo.width != width ||
-        d->pvideo.height != height) {
+    /*
+     * The existing image is reusable when it already has these dimensions.
+     * pvideo.width/height were previously never assigned, so this test always
+     * failed and the image, view and sampler were destroyed and recreated on
+     * every frame the overlay was visible.
+     */
+    if (d->pvideo.image != VK_NULL_HANDLE) {
+        if (d->pvideo.width == width && d->pvideo.height == height) {
+            return;
+        }
         destroy_pvideo_image(pg);
     }
 
@@ -128,6 +139,9 @@ static void create_pvideo_image(PGRAPHState *pg, int width, int height)
     };
     VK_CHECK(vkCreateSampler(r->device, &sampler_create_info, NULL,
                              &d->pvideo.sampler));
+
+    d->pvideo.width = width;
+    d->pvideo.height = height;
 }
 
 static void upload_pvideo_image(PGRAPHState *pg, PvideoState state)
@@ -865,32 +879,47 @@ static void update_uniforms(PGRAPHState *pg, SurfaceBinding *surface)
     PGRAPHVkState *r = pg->vk_renderer_state;
     ShaderUniformLayout *l = &r->display.display_frag->push_constants;
 
-    int display_size_loc = uniform_index(l, "display_size");  // FIXME: Cache
-    uniform2f(l, display_size_loc, r->display.width, r->display.height);
+    if (r->display.uniform_idx.layout != l) {
+        r->display.uniform_idx.layout = l;
+        r->display.uniform_idx.display_size = uniform_index(l, "display_size");
+        r->display.uniform_idx.line_offset = uniform_index(l, "line_offset");
+        r->display.uniform_idx.pvideo_enable =
+            uniform_index(l, "pvideo_enable");
+        r->display.uniform_idx.pvideo_color_key_enable =
+            uniform_index(l, "pvideo_color_key_enable");
+        r->display.uniform_idx.pvideo_color_key =
+            uniform_index(l, "pvideo_color_key");
+        r->display.uniform_idx.pvideo_in_pos =
+            uniform_index(l, "pvideo_in_pos");
+        r->display.uniform_idx.pvideo_pos = uniform_index(l, "pvideo_pos");
+        r->display.uniform_idx.pvideo_scale = uniform_index(l, "pvideo_scale");
+    }
+
+    uniform2f(l, r->display.uniform_idx.display_size, r->display.width,
+              r->display.height);
 
     VGADisplayParams vga_display_params;
     d->vga.get_params(&d->vga, &vga_display_params);
     int line_offset = vga_display_params.line_offset ?
                           surface->pitch / vga_display_params.line_offset :
                           1;
-    int line_offset_loc = uniform_index(l, "line_offset");
-    uniform1f(l, line_offset_loc, line_offset);
+    uniform1f(l, r->display.uniform_idx.line_offset, line_offset);
 
     PvideoState *pvideo = &r->display.pvideo.state;
-    uniform1i(l, uniform_index(l, "pvideo_enable"), pvideo->enabled);
+    uniform1i(l, r->display.uniform_idx.pvideo_enable, pvideo->enabled);
     if (pvideo->enabled) {
-        uniform1i(l, uniform_index(l, "pvideo_color_key_enable"),
+        uniform1i(l, r->display.uniform_idx.pvideo_color_key_enable,
                   pvideo->color_key_enabled);
         uniform3f(
-            l, uniform_index(l, "pvideo_color_key"),
+            l, r->display.uniform_idx.pvideo_color_key,
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_RED) / 255.0,
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_GREEN) / 255.0,
             GET_MASK(pvideo->color_key, NV_PVIDEO_COLOR_KEY_BLUE) / 255.0);
-        uniform2f(l, uniform_index(l, "pvideo_in_pos"), pvideo->in_s / 16.f,
+        uniform2f(l, r->display.uniform_idx.pvideo_in_pos, pvideo->in_s / 16.f,
                   pvideo->in_t / 8.f);
-        uniform4f(l, uniform_index(l, "pvideo_pos"), pvideo->out_x,
+        uniform4f(l, r->display.uniform_idx.pvideo_pos, pvideo->out_x,
                   pvideo->out_y, pvideo->out_width, pvideo->out_height);
-        uniform4f(l, uniform_index(l, "pvideo_scale"), pvideo->scale_x,
+        uniform4f(l, r->display.uniform_idx.pvideo_scale, pvideo->scale_x,
                   pvideo->scale_y, 1.0f / pg->surface_scale_factor, 1.0);
     }
 }
