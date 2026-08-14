@@ -519,6 +519,8 @@ static void shader_cache_entry_init(Lru *lru, LruNode *node, const void *state)
     binding->cached = false;
     binding->program = NULL;
     binding->save_thread = NULL;
+    /* Node reused for different state: cached uniform values no longer apply. */
+    binding->uniform_values_valid = false;
 }
 
 static void shader_cache_entry_post_evict(Lru *lru, LruNode *node)
@@ -718,15 +720,38 @@ void pgraph_gl_shader_cache_to_disk(ShaderBinding *binding)
     qemu_thread_create(binding->save_thread, name, shader_write_to_disk, binding, QEMU_THREAD_JOINABLE);
 }
 
-static void apply_uniform_updates(const UniformInfo *info, int *locs,
-                                  void *values, size_t count)
+/*
+ * Upload uniform values that differ from what this program already holds.
+ *
+ * `last` is the previously uploaded copy of `values` for this program, or NULL
+ * to force a full upload. It is updated in place for the uniforms that are
+ * actually sent. Returns true if anything was uploaded.
+ *
+ * Previously every uniform went up on every draw, which for the vertex stage
+ * meant re-sending a vec4[192] constant block plus the light tables regardless
+ * of whether anything had moved.
+ */
+static bool apply_uniform_updates(const UniformInfo *info, int *locs,
+                                  void *values, void *last, size_t count)
 {
+    bool uploaded = false;
+
     for (int i = 0; i < count; i++) {
         if (locs[i] == -1) {
             continue;
         }
 
         void *value = (char*)values + info[i].val_offs;
+
+        if (last) {
+            void *prev = (char *)last + info[i].val_offs;
+            size_t nbytes = info[i].size * info[i].count;
+            if (memcmp(prev, value, nbytes) == 0) {
+                continue;
+            }
+            memcpy(prev, value, nbytes);
+        }
+        uploaded = true;
 
         switch (info[i].type) {
         case UniformElementType_uint:
@@ -770,19 +795,24 @@ static void apply_uniform_updates(const UniformInfo *info, int *locs,
 #if DEBUG_NV2A_GL
     assert(glGetError() == GL_NO_ERROR);
 #endif
+
+    return uploaded;
 }
 
-// FIXME: Dirty tracking
 // FIXME: Consider UBO to align with VK renderer
 static void update_shader_uniforms(PGRAPHState *pg, ShaderBinding *binding)
 {
     PGRAPHGLState *r = pg->gl_renderer_state;
 
+    /* First upload to this program must send everything. */
+    bool have_cache = binding->uniform_values_valid;
+
     VshUniformValues vsh_values;
     pgraph_glsl_set_vsh_uniform_values(pg, &binding->state.vsh,
                                   binding->uniform_locs.vsh, &vsh_values);
-    apply_uniform_updates(VshUniformInfo, binding->uniform_locs.vsh,
-                          &vsh_values, VshUniform__COUNT);
+    bool changed = apply_uniform_updates(
+        VshUniformInfo, binding->uniform_locs.vsh, &vsh_values,
+        have_cache ? &binding->uniform_values.vsh : NULL, VshUniform__COUNT);
 
     PshUniformValues psh_values;
     pgraph_glsl_set_psh_uniform_values(pg, binding->uniform_locs.psh, &psh_values);
@@ -793,8 +823,22 @@ static void update_shader_uniforms(PGRAPHState *pg, ShaderBinding *binding)
             psh_values.texScale[i] = scale;
         }
     }
-    apply_uniform_updates(PshUniformInfo, binding->uniform_locs.psh,
-                          &psh_values, PshUniform__COUNT);
+    changed |= apply_uniform_updates(
+        PshUniformInfo, binding->uniform_locs.psh, &psh_values,
+        have_cache ? &binding->uniform_values.psh : NULL, PshUniform__COUNT);
+
+    if (!have_cache) {
+        /*
+         * apply_uniform_updates() only maintains the copy for uniforms it
+         * actually considered, so seed the whole cache on the first pass.
+         */
+        binding->uniform_values.vsh = vsh_values;
+        binding->uniform_values.psh = psh_values;
+        binding->uniform_values_valid = true;
+    }
+
+    nv2a_profile_inc_counter(changed ? NV2A_PROF_SHADER_UBO_DIRTY :
+                                       NV2A_PROF_SHADER_UBO_NOTDIRTY);
 }
 
 void pgraph_gl_bind_shaders(PGRAPHState *pg)

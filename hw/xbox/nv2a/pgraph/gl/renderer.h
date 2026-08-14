@@ -64,6 +64,14 @@ typedef struct SurfaceBinding {
 
     GLuint gl_buffer;
     SurfaceFormatInfo fmt;
+
+    /*
+     * Dimensions gl_buffer's level 0 was allocated with, already scaled. Lets
+     * uploads use glTexSubImage2D instead of respecifying storage, while still
+     * coping with a surface scale factor change under an existing binding.
+     */
+    unsigned int gl_alloc_width;
+    unsigned int gl_alloc_height;
 } SurfaceBinding;
 
 typedef struct TextureBinding {
@@ -79,6 +87,8 @@ typedef struct TextureBinding {
     unsigned int addrp;
     uint32_t border_color;
     bool border_color_set;
+    uint32_t max_anisotropy;
+    bool max_anisotropy_set;
     GLenum gl_target;
     GLuint gl_texture;
 } TextureBinding;
@@ -125,6 +135,17 @@ typedef struct ShaderBinding {
         PshUniformLocs psh;
         VshUniformLocs vsh;
     } uniform_locs;
+
+    /*
+     * Last values uploaded to this program. Uniform state lives in the program
+     * object, so it stays valid across glUseProgram and can be cached per
+     * binding. Only meaningful once uniform_values_valid is set.
+     */
+    struct {
+        PshUniformValues psh;
+        VshUniformValues vsh;
+    } uniform_values;
+    bool uniform_values_valid;
 } ShaderBinding;
 
 typedef struct VertexKey {
@@ -205,8 +226,23 @@ typedef struct PGRAPHGLState {
 
     unsigned int zpass_pixel_count_result;
     unsigned int gl_zpass_pixel_count_query_count;
+    unsigned int gl_zpass_pixel_count_query_capacity;
     GLuint *gl_zpass_pixel_count_queries;
     QSIMPLEQ_HEAD(, QueryReport) report_queue;
+
+    /* Recycled GL query objects, to avoid gen/delete churn per draw. */
+    GLuint *query_pool;
+    unsigned int query_pool_count;
+    unsigned int query_pool_capacity;
+
+    /*
+     * Persistent scratch buffers for surface transfers, so the swizzle and
+     * pitch-normalization paths do not malloc per call.
+     */
+    uint8_t *surface_swizzle_buf;
+    size_t surface_swizzle_buf_size;
+    uint8_t *surface_pitch_buf;
+    size_t surface_pitch_buf_size;
 
     bool shader_cache_writeback_pending;
     QemuEvent shader_cache_writeback_complete;
