@@ -20,7 +20,29 @@
 #include "qemu/osdep.h"
 #include "qemu/fast-hash.h"
 #include "renderer.h"
+#include "ui/xemu-settings.h"
 #include <math.h>
+
+/*
+ * On-disk container for the Vulkan pipeline cache.
+ *
+ * The blob returned by vkGetPipelineCacheData() carries its own header that
+ * the driver validates, but feeding a cache from different hardware or a
+ * different driver build is pointless work at best. The fields below let us
+ * reject a mismatched file before handing it to the driver at all.
+ */
+#define VK_PIPELINE_CACHE_MAGIC   0x434b5058 /* 'XPKC' */
+#define VK_PIPELINE_CACHE_VERSION 1
+
+typedef struct VkPipelineCacheFileHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t driver_version;
+    uint32_t data_size;
+    uint8_t uuid[VK_UUID_SIZE];
+} VkPipelineCacheFileHeader;
 
 void pgraph_vk_draw_begin(NV2AState *d)
 {
@@ -121,15 +143,112 @@ static bool pipeline_cache_entry_compare(Lru *lru, LruNode *node,
     return memcmp(&snode->key, key, sizeof(PipelineKey));
 }
 
+static char *pipeline_cache_path(void)
+{
+    return g_strdup_printf("%svulkan_pipeline_cache.bin",
+                           xemu_settings_get_base_path());
+}
+
+/*
+ * Load a previously saved pipeline cache. Returns NULL when there is nothing
+ * usable, in which case the cache simply starts empty. Caller frees.
+ */
+static gchar *load_pipeline_cache_data(PGRAPHVkState *r, size_t *data_size)
+{
+    *data_size = 0;
+
+    if (!g_config.perf.cache_shaders) {
+        return NULL;
+    }
+
+    g_autofree char *path = pipeline_cache_path();
+    g_autofree gchar *contents = NULL;
+    gsize length = 0;
+
+    if (!g_file_get_contents(path, &contents, &length, NULL)) {
+        return NULL; /* No cache yet; normal on first run. */
+    }
+
+    VkPipelineCacheFileHeader hdr;
+    if (length < sizeof(hdr)) {
+        fprintf(stderr, "nv2a/vk: pipeline cache truncated, ignoring\n");
+        return NULL;
+    }
+    memcpy(&hdr, contents, sizeof(hdr));
+
+    const VkPhysicalDeviceProperties *props = &r->device_props;
+    if (hdr.magic != VK_PIPELINE_CACHE_MAGIC ||
+        hdr.version != VK_PIPELINE_CACHE_VERSION ||
+        hdr.vendor_id != props->vendorID ||
+        hdr.device_id != props->deviceID ||
+        hdr.driver_version != props->driverVersion ||
+        memcmp(hdr.uuid, props->pipelineCacheUUID, VK_UUID_SIZE) != 0 ||
+        hdr.data_size != length - sizeof(hdr)) {
+        /* Different GPU or driver, or a stale file. Start fresh. */
+        return NULL;
+    }
+
+    *data_size = hdr.data_size;
+    gchar *data = g_memdup2(contents + sizeof(hdr), hdr.data_size);
+    return data;
+}
+
+static void save_pipeline_cache_data(PGRAPHVkState *r)
+{
+    if (!g_config.perf.cache_shaders) {
+        return;
+    }
+
+    size_t data_size = 0;
+    if (vkGetPipelineCacheData(r->device, r->vk_pipeline_cache, &data_size,
+                               NULL) != VK_SUCCESS || data_size == 0) {
+        return;
+    }
+
+    g_autofree uint8_t *data = g_malloc(data_size);
+    if (vkGetPipelineCacheData(r->device, r->vk_pipeline_cache, &data_size,
+                               data) != VK_SUCCESS) {
+        return;
+    }
+
+    const VkPhysicalDeviceProperties *props = &r->device_props;
+    VkPipelineCacheFileHeader hdr = {
+        .magic = VK_PIPELINE_CACHE_MAGIC,
+        .version = VK_PIPELINE_CACHE_VERSION,
+        .vendor_id = props->vendorID,
+        .device_id = props->deviceID,
+        .driver_version = props->driverVersion,
+        .data_size = data_size,
+    };
+    memcpy(hdr.uuid, props->pipelineCacheUUID, VK_UUID_SIZE);
+
+    g_autofree uint8_t *blob = g_malloc(sizeof(hdr) + data_size);
+    memcpy(blob, &hdr, sizeof(hdr));
+    memcpy(blob + sizeof(hdr), data, data_size);
+
+    g_autofree char *path = pipeline_cache_path();
+    GError *err = NULL;
+    /* g_file_set_contents replaces atomically, so a crash cannot truncate it. */
+    if (!g_file_set_contents(path, (const gchar *)blob, sizeof(hdr) + data_size,
+                             &err)) {
+        fprintf(stderr, "nv2a/vk: could not save pipeline cache: %s\n",
+                err ? err->message : "unknown error");
+        g_clear_error(&err);
+    }
+}
+
 static void init_pipeline_cache(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
+    size_t initial_size = 0;
+    g_autofree gchar *initial_data = load_pipeline_cache_data(r, &initial_size);
+
     VkPipelineCacheCreateInfo cache_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .flags = 0,
-        .initialDataSize = 0,
-        .pInitialData = NULL,
+        .initialDataSize = initial_size,
+        .pInitialData = initial_size ? initial_data : NULL,
         .pNext = NULL,
     };
     VK_CHECK(vkCreatePipelineCache(r->device, &cache_info, NULL,
@@ -156,6 +275,8 @@ static void finalize_pipeline_cache(PGRAPHState *pg)
     lru_flush(&r->pipeline_cache);
     g_free(r->pipeline_cache_entries);
     r->pipeline_cache_entries = NULL;
+
+    save_pipeline_cache_data(r);
 
     vkDestroyPipelineCache(r->device, r->vk_pipeline_cache, NULL);
 }
