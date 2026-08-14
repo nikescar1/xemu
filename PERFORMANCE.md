@@ -131,6 +131,72 @@ gain does not justify the change:
   per frame. Pooling them adds lifetime complexity for no measurable gain; the
   stale `FIXME: Pre-allocate` on the query results buffer was dropped.
 
+## Round three: core, frontend and audio
+
+| Area | Change | Commit | Runtime-verified |
+|---|---|---|---|
+| NV2A | CTX_SWITCH mirror only on subchannel/object change | `7771850` | **needs a game** |
+| NV2A | `set_bit` instead of `bitmap_set` | `7771850` | starts clean |
+| NV2A | Texture shape/length cached per stage | `7771850` | **needs a game** |
+| NV2A | `lru_get_one_free` skips scan when nothing is free | `7771850` | starts clean |
+| NV2A | S3TC dispatch hoisted, packed pixel stores | `7771850` | **needs a game** |
+| UI | `glGetError` hoisted out of assert | `f18e42c` | starts clean |
+| Audio | Resampler bypassed at unity pitch | `6a1ea3e` | **needs a game** |
+| Audio | Envelope decay clamped at sustain | `6a1ea3e` | **needs a game** |
+| Audio | `exp2f` for pitch rate | `6a1ea3e` | starts clean |
+| Audio | Output gain recomputed only on change | `0760b35` | starts clean |
+
+### Audio notes
+
+Two of the audio changes are accuracy fixes as much as performance ones.
+
+Every voice was fed through libsamplerate's sinc converter regardless of pitch.
+At unity rate that is not a no-op: a sinc pass at ratio 1.0 still convolves the
+signal, applying a slight low-pass and group delay to audio the console passes
+through untouched. Bypassing it for unity-pitch voices is both cheaper and
+closer to hardware. The bypass repeats the starvation padding the resample
+callback already had, because the caller loops until it has a full frame and
+would otherwise spin on a voice that stays active while producing nothing.
+
+Envelope decay could return a level below the sustain level, because the curve
+is evaluated before the state advances. That produced a one-frame dip under
+sustain and an audible step back up as the envelope settled. The source already
+carried a FIXME asking for exactly this clamp.
+
+The `vp.c` FIXME about not doing two-channel resampling for mono voices is
+still open, but matters much less now: mono voices at unity pitch no longer
+reach the converter at all.
+
+### Still not done, and why
+
+- **Vulkan sampler/texture cache split.** Investigated properly this round. The
+  blast radius is smaller than feared — only one consumer of the sampler handle
+  (`vk/shaders.c:213`) and one release function — so it is tractable. But the
+  sampler is not a pure function of the sampler registers: `minLod`/`maxLod`
+  come from `state.min_mipmap_level` and `state.levels`, `mipmapMode` depends on
+  the format and mip count, and `addressModeW` depends on dimensionality. A
+  correct split needs a sampler key spanning both sets, and it cannot be
+  exercised here at all — the Vulkan renderer never initializes without a BIOS,
+  even with lavapipe present.
+- **Vulkan frames in flight.** Unchanged assessment: N-buffering command
+  buffers, descriptor pools and framebuffers plus a reworked fence and semaphore
+  chain. This is the ceiling on Vulkan throughput and the right next big piece.
+- **GL `glFinish` on flip.** A fence replacement blocks for the same duration,
+  so the only real win is removing the wait, which changes emulated timing and
+  removes the throttle that keeps the emulation thread from running ahead of the
+  GPU. Needs measurement first.
+- **BQL narrowing around `xemu_hud_update()`.** Requires auditing the whole xui
+  tree for which widgets touch QEMU state. Getting it wrong introduces data
+  races rather than visible glitches, which is the worst failure mode to ship
+  unvalidated.
+- **`RenderDecal` GL state queries.** 17 call sites, all UI-only; the queries
+  only run while settings pages are open and never during gameplay. Threading
+  texture dimensions through every caller risks UI glitches for no in-game gain.
+- **Windows arm64 LTO and `-mtune`.** Both are release build-config changes that
+  cannot be exercised here. `-mtune` additionally needs per-architecture
+  conditioning, since the Linux workflow builds aarch64 from the same option
+  list and an x86 tuning flag would fail that build outright.
+
 ## What still needs validating
 
 Ranked by risk. Items 2 and 8 are the ones to look at first.
@@ -453,3 +519,13 @@ core. That is enough to exercise startup and the UI, not to benchmark.
   split, Vulkan frames in flight, GL flip `glFinish`) were deliberately left
   alone with reasoning recorded above; two more were judged not worth the
   change. Still no performance measurements — no guest available.
+- **2026-08-14 (round three)** — Cleared the remaining NV2A core backlog and the
+  safe part of the frontend backlog. Then audited the MCPX APU: found that every
+  voice was resampled through a sinc converter even at unity pitch, which is
+  both the most expensive thing in the per-voice path and less faithful than the
+  hardware, and that envelope decay could dip below the sustain level. Both
+  fixed, along with two smaller audio costs. Re-examined the Vulkan sampler
+  cache split and confirmed it is tractable but that the sampler depends on
+  image state as well as sampler registers; it remains unimplemented because the
+  Vulkan renderer cannot be exercised in this environment at all. Still no
+  performance measurements.
