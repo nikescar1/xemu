@@ -208,10 +208,11 @@ void pgraph_gl_draw_begin(NV2AState *d)
                     & NV_PGRAPH_SETUPRASTER_FRONTFACE
                         ? GL_CW : GL_CCW);
 
-    /* Polygon offset is handled in geometry and fragment shaders explicitly */
-    glDisable(GL_POLYGON_OFFSET_FILL);
-    glDisable(GL_POLYGON_OFFSET_LINE);
-    glDisable(GL_POLYGON_OFFSET_POINT);
+    /*
+     * Polygon offset, depth clamp, provoking vertex and program point size are
+     * constant for the lifetime of the render context and are set once in
+     * pgraph_gl_init(). Nothing else in the renderer toggles them.
+     */
 
     /* Depth testing */
     if (depth_test) {
@@ -224,11 +225,6 @@ void pgraph_gl_draw_begin(NV2AState *d)
     } else {
         glDisable(GL_DEPTH_TEST);
     }
-
-    glEnable(GL_DEPTH_CLAMP);
-
-    /* Set first vertex convention to match Vulkan default */
-    glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
 
     if (stencil_test) {
         glEnable(GL_STENCIL_TEST);
@@ -274,8 +270,6 @@ void pgraph_gl_draw_begin(NV2AState *d)
         glDisable(GL_DITHER);
     }
 
-    glEnable(GL_PROGRAM_POINT_SIZE);
-
     bool anti_aliasing = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_ANTIALIASING), NV_PGRAPH_ANTIALIASING_ENABLE);
 
     /* Edge Antialiasing */
@@ -317,15 +311,29 @@ void pgraph_gl_draw_begin(NV2AState *d)
 
     /* Visibility testing */
     if (pg->zpass_pixel_count_enable) {
-        r->gl_zpass_pixel_count_query_count++;
-        r->gl_zpass_pixel_count_queries = (GLuint*)g_realloc(
-            r->gl_zpass_pixel_count_queries,
-            sizeof(GLuint) * r->gl_zpass_pixel_count_query_count);
+        /*
+         * Grow geometrically. This used to realloc by one element per draw,
+         * which is quadratic copying across a report window.
+         */
+        if (r->gl_zpass_pixel_count_query_count >=
+            r->gl_zpass_pixel_count_query_capacity) {
+            r->gl_zpass_pixel_count_query_capacity =
+                r->gl_zpass_pixel_count_query_capacity ?
+                    r->gl_zpass_pixel_count_query_capacity * 2 : 256;
+            r->gl_zpass_pixel_count_queries = (GLuint *)g_realloc(
+                r->gl_zpass_pixel_count_queries,
+                sizeof(GLuint) * r->gl_zpass_pixel_count_query_capacity);
+        }
 
+        /* Reuse a retired query object rather than creating one per draw. */
         GLuint gl_query;
-        glGenQueries(1, &gl_query);
+        if (r->query_pool_count) {
+            gl_query = r->query_pool[--r->query_pool_count];
+        } else {
+            glGenQueries(1, &gl_query);
+        }
         r->gl_zpass_pixel_count_queries[
-            r->gl_zpass_pixel_count_query_count - 1] = gl_query;
+            r->gl_zpass_pixel_count_query_count++] = gl_query;
         glBeginQuery(GL_SAMPLES_PASSED, gl_query);
     }
 }

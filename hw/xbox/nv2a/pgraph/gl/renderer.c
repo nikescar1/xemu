@@ -64,6 +64,21 @@ static void pgraph_gl_init(NV2AState *d, Error **errp)
     glGetFloatv(GL_SMOOTH_LINE_WIDTH_RANGE, r->supported_smooth_line_width_range);
     glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, r->supported_aliased_line_width_range);
 
+    /*
+     * Context-lifetime state. These were previously re-issued on every draw
+     * even though nothing in the renderer ever changes them: polygon offset is
+     * handled in the geometry and fragment shaders instead of by fixed
+     * function, and the provoking vertex convention is fixed to match the
+     * Vulkan default. glProvokingVertex in particular can trigger driver state
+     * revalidation, so it is worth issuing once.
+     */
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glDisable(GL_POLYGON_OFFSET_LINE);
+    glDisable(GL_POLYGON_OFFSET_POINT);
+    glEnable(GL_DEPTH_CLAMP);
+    glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+    glEnable(GL_PROGRAM_POINT_SIZE);
+
     pgraph_gl_init_surfaces(pg);
     pgraph_gl_init_reports(d);
     pgraph_gl_init_textures(d);

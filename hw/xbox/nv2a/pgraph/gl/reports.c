@@ -22,6 +22,41 @@
 #include <hw/xbox/nv2a/nv2a_int.h>
 #include "renderer.h"
 
+/* Upper bound on retired query objects kept for reuse. */
+#define QUERY_POOL_MAX 4096
+
+/*
+ * Return finished query objects to the pool instead of deleting them. Draws
+ * that use occlusion queries take one per draw, so without recycling this is a
+ * glGenQueries/glDeleteQueries pair per draw for the whole report window.
+ */
+static void recycle_queries(PGRAPHGLState *r, GLuint *queries,
+                            unsigned int count)
+{
+    if (!count) {
+        return;
+    }
+
+    unsigned int keep = MIN(count, QUERY_POOL_MAX - MIN(r->query_pool_count,
+                                                        QUERY_POOL_MAX));
+    if (keep < count) {
+        /* Pool is full; drop the remainder for real. */
+        glDeleteQueries(count - keep, queries + keep);
+    }
+    if (!keep) {
+        return;
+    }
+
+    if (r->query_pool_count + keep > r->query_pool_capacity) {
+        r->query_pool_capacity = MAX(r->query_pool_count + keep,
+                                     r->query_pool_capacity * 2);
+        r->query_pool = (GLuint *)g_realloc(
+            r->query_pool, sizeof(GLuint) * r->query_pool_capacity);
+    }
+    memcpy(r->query_pool + r->query_pool_count, queries, keep * sizeof(GLuint));
+    r->query_pool_count += keep;
+}
+
 static void process_pending_report(NV2AState *d, QueryReport *report)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -47,7 +82,7 @@ static void process_pending_report(NV2AState *d, QueryReport *report)
     }
 
     if (report->query_count) {
-        glDeleteQueries(report->query_count, report->queries);
+        recycle_queries(r, report->queries, report->query_count);
         g_free(report->queries);
     }
 
@@ -76,8 +111,8 @@ void pgraph_gl_clear_report_value(NV2AState *d)
      *        the report memory block?
      */
     if (r->gl_zpass_pixel_count_query_count) {
-        glDeleteQueries(r->gl_zpass_pixel_count_query_count,
-                        r->gl_zpass_pixel_count_queries);
+        recycle_queries(r, r->gl_zpass_pixel_count_queries,
+                        r->gl_zpass_pixel_count_query_count);
         r->gl_zpass_pixel_count_query_count = 0;
     }
 
@@ -107,6 +142,7 @@ void pgraph_gl_get_report(NV2AState *d, uint32_t parameter)
     QSIMPLEQ_INSERT_TAIL(&r->report_queue, report, entry);
 
     r->gl_zpass_pixel_count_query_count = 0;
+    r->gl_zpass_pixel_count_query_capacity = 0;
     r->gl_zpass_pixel_count_queries = NULL;
 }
 
@@ -128,4 +164,15 @@ void pgraph_gl_finalize_reports(PGRAPHState *pg)
                         r->gl_zpass_pixel_count_queries);
         r->gl_zpass_pixel_count_query_count = 0;
     }
+    g_free(r->gl_zpass_pixel_count_queries);
+    r->gl_zpass_pixel_count_queries = NULL;
+    r->gl_zpass_pixel_count_query_capacity = 0;
+
+    if (r->query_pool_count) {
+        glDeleteQueries(r->query_pool_count, r->query_pool);
+    }
+    g_free(r->query_pool);
+    r->query_pool = NULL;
+    r->query_pool_count = 0;
+    r->query_pool_capacity = 0;
 }
