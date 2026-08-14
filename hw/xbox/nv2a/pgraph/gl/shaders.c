@@ -839,6 +839,14 @@ update_uniforms:
     assert(r->shader_binding);
     assert(r->shader_binding->initialized);
     update_shader_uniforms(pg, r->shader_binding);
+
+    /*
+     * The dirty register map has been consumed for this draw, so reset it.
+     * Without this the map stays set forever, pgraph_glsl_check_shader_state_dirty()
+     * always reports dirty, and the fast path above can never be taken. The
+     * Vulkan renderer does the same in create_pipeline().
+     */
+    pgraph_clear_dirty_reg_map(pg);
 }
 
 GLuint pgraph_gl_compile_shader(const char *vs_src, const char *fs_src)
