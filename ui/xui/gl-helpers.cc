@@ -59,6 +59,10 @@ typedef struct DecalShader_
     GLint time_loc;
     GLint scale_loc;
     GLint palette_loc[256];
+
+    /* Last palette uploaded to this program, to skip redundant uploads. */
+    uint32_t palette_cache[256];
+    bool palette_cache_valid;
 } DecalShader;
 
 static DecalShader *g_decal_shader,
@@ -205,6 +209,7 @@ DecalShader *NewDecalShader(enum ShaderType type)
     s->flip = 0;
     s->scale = 1.4;
     s->time = 0;
+    s->palette_cache_valid = false;
 
     const char *vert_src = R"(
 #version 150 core
@@ -910,11 +915,23 @@ void RenderFramebuffer(GLint tex, int width, int height, bool flip, float scale[
     glUniform4f(s->tex_scale_offset_loc, 1.0, 1.0, 0, 0);
     glUniform1i(s->tex_loc, 0);
 
+    /*
+     * The DAC palette is 256 entries but almost never changes after boot.
+     * Pack it, compare against what this program already holds, and upload
+     * only on a real change. GLSL uniform array elements occupy consecutive
+     * locations, so the whole array goes up in a single call rather than 256.
+     */
     const uint8_t *palette = nv2a_get_dac_palette();
+    uint32_t packed[256];
     for (int i = 0; i < 256; i++) {
-        uint32_t e = (palette[i * 3 + 2] << 16) | (palette[i * 3 + 1] << 8) |
-                     palette[i * 3];
-        glUniform1ui(s->palette_loc[i], e);
+        packed[i] = (palette[i * 3 + 2] << 16) | (palette[i * 3 + 1] << 8) |
+                    palette[i * 3];
+    }
+    if (!s->palette_cache_valid ||
+        memcmp(s->palette_cache, packed, sizeof(packed)) != 0) {
+        memcpy(s->palette_cache, packed, sizeof(packed));
+        s->palette_cache_valid = true;
+        glUniform1uiv(s->palette_loc[0], 256, packed);
     }
 
     glClearColor(0, 0, 0, 0);
