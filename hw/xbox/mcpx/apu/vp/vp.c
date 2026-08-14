@@ -59,6 +59,7 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     if (d->vp.filters[v].resampler) {
         src_reset(d->vp.filters[v].resampler);
     }
+    d->vp.filters[v].resampler_bypassed = false;
 }
 
 static bool voice_should_mute(uint16_t v)
@@ -762,7 +763,6 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
         uint8_t sustain_level =
             voice_get_mask(d, v, reg_a, NV_PAVS_VOICE_CFG_ENVA_EA_SUSTAINLEVEL);
 
-        // FIXME: Decay should return a value no less than sustain
         float value;
         if (decay_rate == 0) {
             value = 0.0f;
@@ -772,6 +772,17 @@ static float voice_step_envelope(MCPXAPUState *d, uint16_t v, uint32_t reg_0,
             value = 255.0f * powf(0.99988799f, (decay_rate * 16 - count) *
                                                    4096 / decay_rate);
         }
+
+        /*
+         * Decay runs from full level down to the sustain level and must not go
+         * below it. The curve above can undershoot before the state advances,
+         * which produced a one-frame dip under sustain and an audible step back
+         * up when the envelope settled.
+         */
+        if (value < sustain_level) {
+            value = sustain_level;
+        }
+
         if (value <= (sustain_level + 0.2f) || (value > 255.0f)) {
             // FIXME: Should we still update lvl?
             cur++;
@@ -1160,6 +1171,66 @@ static int voice_resample(MCPXAPUState *d, uint16_t v, float samples[][2],
     assert(v < MCPX_HW_MAX_VOICES);
     MCPXAPUVoiceFilter *filter = &d->vp.filters[v];
 
+    /*
+     * At unity rate there is nothing to resample. Feeding the voice through
+     * the sinc converter anyway is both the most expensive thing this function
+     * can do and less faithful than the hardware: a sinc pass at ratio 1.0
+     * still convolves the signal, applying a slight low-pass and group delay
+     * to audio the console would have passed through untouched. Voices playing
+     * at their native rate, which is the common case for streamed music and
+     * most samples, now bypass it entirely.
+     *
+     * powf(2.0f, 0.0f) is exactly 1.0f, so the equality test is reliable: any
+     * pitch offset at all takes the resampling path.
+     */
+    if (rate == 1.0f) {
+        if (!filter->resampler_bypassed) {
+            /* Drop converter history so it cannot leak into a later pass. */
+            if (filter->resampler) {
+                src_reset(filter->resampler);
+            }
+            filter->resampler_bypassed = true;
+        }
+
+        int sample_count = 0;
+        while (sample_count < requested_num) {
+            int active = voice_get_mask(d, v, NV_PAVS_VOICE_PAR_STATE,
+                                        NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE);
+            if (!active) {
+                break;
+            }
+            int count = voice_get_samples(d, v, &samples[sample_count],
+                                          requested_num - sample_count);
+            if (count <= 0) {
+                break;
+            }
+            sample_count += count;
+        }
+
+        if (sample_count == 0) {
+            return -1;
+        }
+        if (sample_count < requested_num) {
+            /*
+             * Same starvation handling as the resample callback: pad out the
+             * frame rather than returning short, so the caller always sees a
+             * full frame and cannot spin on a voice that stays active while
+             * producing nothing.
+             */
+            memset(&samples[sample_count], 0,
+                   (requested_num - sample_count) * 2 * sizeof(float));
+            sample_count = requested_num;
+        }
+        return sample_count;
+    }
+
+    if (filter->resampler_bypassed) {
+        if (filter->resampler) {
+            src_reset(filter->resampler);
+        }
+        filter->resampler_bypassed = false;
+    }
+
     if (filter->resampler == NULL) {
         filter->voice = v;
         int err;
@@ -1317,7 +1388,8 @@ static void voice_process(MCPXAPUState *d,
                                NV_PAVS_VOICE_TAR_PITCH_LINK_PITCH);
     int8_t ps = voice_get_mask(d, v, NV_PAVS_VOICE_CFG_ENV0,
                                NV_PAVS_VOICE_CFG_ENV0_EF_PITCHSCALE);
-    float rate = 1.0 / powf(2.0f, (p + ps * 32 * ef_value) / 4096.0f);
+    /* exp2f is the direct form of this and avoids the generic powf path. */
+    float rate = 1.0f / exp2f((p + ps * 32 * ef_value) / 4096.0f);
     dbg->rate = rate;
 
     float ea_value = voice_step_envelope(
