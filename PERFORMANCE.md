@@ -7,7 +7,7 @@ what was changed, what it is expected to do, and what still needs proving.
 measurement lands, and whenever a finding is added, disproved, or superseded. A
 stale entry here is worse than no entry, because the next person will trust it.
 
-- **Last updated:** 2026-08-14
+- **Last updated:** 2026-08-14 (round two: GL and Vulkan renderer backlog)
 - **Baseline branch:** `claude/perf-baseline-bench` — master plus the benchmark
   harness and nothing else. This is the A/B control.
 - **Work branch:** `claude/perf-wins-1-10` — branched from the baseline, so both
@@ -54,6 +54,82 @@ scripts/xemu-bench-compare.py runs/baseline runs/optimized
 under Xvfb with software GL to the point of GL context creation and steady-state
 UI rendering, with no asserts, crashes or new diagnostics. It is **not**
 evidence about rendering correctness or about performance.
+
+## Status of the renderer backlog changes (round two)
+
+A second pass took the GL and Vulkan backlog items below and implemented the
+ones that could be done without guessing. Same caveat as above: compiled and
+smoke-tested, not measured.
+
+| Area | Change | Commit | Built | Runtime-verified |
+|---|---|---|---|---|
+| GL | Per-uniform dirty tracking | `cf22de8` | yes | **needs a game** |
+| GL | Constant draw state hoisted to init | `266919e` | yes | starts clean |
+| GL | Occlusion query pool + geometric growth | `266919e` | yes | **needs a game** |
+| GL | `glTexSubImage2D` for surface uploads | `4da1004` | yes | **needs a game** |
+| GL | Removed pixel-store state queries | `4da1004` | yes | starts clean |
+| GL | Scratch buffers for surface transfers | `4da1004` | yes | **needs a game** |
+| GL | Anisotropy change-guarded | `4da1004` | yes | **needs a game** |
+| VK | Per-submission fence, not `vkQueueWaitIdle` | `f1507ea` | yes | **needs a GPU** |
+| VK | Texture debug labels fully gated | `f1507ea` | yes | **needs a GPU** |
+| VK | PVIDEO image no longer recreated per frame | `e692c91` | yes | **needs a GPU** |
+| VK | Display push-constant indices cached | `e692c91` | yes | **needs a GPU** |
+| VK | SPIR-V disk cache | `d75f0fc` | yes | **needs a GPU** |
+
+The Vulkan renderer could not be exercised at all here. Lavapipe is present, so
+the binary starts with `display.renderer = VULKAN` configured, but the renderer
+is only initialized once a guest drives pgraph, which needs a BIOS. Every
+Vulkan change above is compile-verified only.
+
+### A real bug found while doing this
+
+`create_pvideo_image()` compared against `d->pvideo.width/height` to decide
+whether the existing overlay image could be reused, but nothing ever assigned
+those fields. They stayed zero, the comparison always failed, and the overlay
+image, image view and sampler were destroyed and recreated on **every frame**
+the overlay was visible. This was not in the original audit; it turned up while
+reading the surrounding code. Fixed in `e692c91`.
+
+### Deliberately not done
+
+Three backlog items were left alone on purpose. Each is a large change whose
+correctness can only be judged by running real games on real hardware, which is
+not possible in this environment; landing them blind would risk silent
+rendering corruption that nothing here could detect.
+
+- **Vulkan: split sampler state out of the texture cache key**
+  (`vk/texture.c:1112`). `TextureKey` mixes image identity (shape, VRAM offsets,
+  scale) with sampler state (filter, address, border colour, anisotropy), so
+  toggling a filter mode forces a full re-decode and re-upload of identical
+  pixels. Fixing it means a separate image cache and sampler cache with
+  different lifetimes, reworked eviction and refcounting, and updates to every
+  descriptor write. Filter choice also interacts with format via
+  `is_linear_filter_supported_for_format()`, so the split is not purely
+  mechanical.
+- **Vulkan: more than one frame in flight** (`vk/draw.c:1280`).
+  `vkWaitForFences` immediately follows every submit, so CPU and GPU never
+  overlap. Fixing it properly means N-buffering command buffers, descriptor
+  pools and framebuffers, and reworking the fence and semaphore chain. This is
+  the ceiling on Vulkan throughput now that the cheaper items are done, and it
+  is the right next big piece of work.
+- **OpenGL: `glFinish` on every emulated flip** (`gl/renderer.c:105`).
+  FLIP_STALL has real serializing semantics on the console, and this also acts
+  as the throttle keeping the emulation thread from running arbitrarily far
+  ahead of the GPU. A fence-based replacement blocks for the same duration, so
+  the only real win is removing the wait altogether, which changes emulated
+  timing. This one genuinely needs measurement before it is touched.
+
+Two smaller things were also left as they are, for the opposite reason — the
+gain does not justify the change:
+
+- `glGetIntegerv(GL_TEXTURE_BINDING_2D)` in `gl/surface.c:895` was left in
+  place. Shadowing it would mean intercepting all eighteen `glBindTexture` call
+  sites in the GL renderer, and a missed one restores the wrong texture. Unlike
+  `glGetError`, texture binding is tracked client-side by essentially every
+  driver, so the query does not force a sync.
+- The per-report `g_malloc` in `vk/reports.c` is a couple of small allocations
+  per frame. Pooling them adds lifetime complexity for no measurable gain; the
+  stale `FIXME: Pre-allocate` on the query results buffer was dropped.
 
 ## What still needs validating
 
@@ -219,54 +295,23 @@ the sole pacing mechanism so no vblank can be missed.
 Ordered roughly by expected value. All were located by reading the code; line
 numbers were accurate at `295c13e`.
 
-### OpenGL renderer
+### Renderers
 
-- **All uniforms re-uploaded every draw** — `gl/shaders.c:767` (carries
-  `// FIXME: Dirty tracking`). ~29 `glUniform*` calls including a `vec4[192]`
-  block, unconditionally. The Vulkan backend already hashes the uniform block
-  and skips unchanged uploads (`vk/shaders.c:481`); mirroring that is the
-  single largest remaining GL win.
-- **Surface upload reallocates texture storage** — `gl/surface.c:959` uses
-  `glTexImage2D` where the storage already exists at identical dimensions.
-  `glTexSubImage2D` is a drop-in. Runs at least once per displayed frame and on
-  every render-target switch.
-- **Synchronous `glGetIntegerv` on surface transfers** — `gl/surface.c:895`
-  (has its own FIXME), `:951`, and `gloffscreen/common.c:44`. Shadow the four
-  values on `PGRAPHGLState`.
-- **Occlusion query churn** — `gl/draw.c:319`: per-draw `g_realloc` growing by
-  one element plus a fresh `glGenQueries`. Grow geometrically, keep a free list.
-- **Anisotropy set unconditionally** — `gl/texture.c:186`. Every neighbouring
-  texture parameter is change-gated; this one is not. Add the cached field.
-- **Six context-lifetime constants re-issued per draw** — `gl/draw.c:212-277`
-  (polygon offset disables, `GL_DEPTH_CLAMP`, `glProvokingVertex`,
-  `GL_PROGRAM_POINT_SIZE`). Nothing else in the tree touches them; move to init.
-- **Per-call scratch allocations in surface transfers** — `gl/surface.c:722`,
-  `:909`, `:924`. Reuse persistent buffers like the existing `scale_buf`.
-- **`glFinish` on every emulated flip** — `gl/renderer.c:105`. FLIP_STALL has
-  real serializing semantics, so measure a fence-based replacement rather than
-  removing it blind.
+The GL and Vulkan backlogs were worked through in round two. What is left is
+listed under "Deliberately not done" above, plus:
 
-### Vulkan renderer
-
-- **`vkQueueWaitIdle` after every single-time command buffer** —
-  `vk/command.c:104`. A full queue drain per texture upload (`vk/texture.c:553`
-  has a FIXME to batch via the nondraw path), per surface transfer and per
-  present. Use a per-submission fence; batch texture uploads.
-- **One frame in flight** — `vk/draw.c:1280` waits on a fence immediately after
-  every submit, so CPU and GPU never overlap. Fixing it properly means
-  N-buffering command buffers, descriptors and framebuffers. Not a small change,
-  but it is the ceiling on Vulkan throughput once the cheap items land.
-- **Sampler state baked into the texture cache key** — `vk/texture.c:1112` (has
-  a FIXME). Toggling a filter mode forces a full re-decode and re-upload of
-  identical pixels. Split image cache from sampler cache.
-- **GLSL→SPIR-V disk cache** — the shutdown hooks in `vk/renderer.c:161` are
-  commented out. Item 8 covers pipelines only; glslang still runs per shader.
-- **Debug labels built on every texture miss** — `vk/texture.c:1042`:
-  `g_strdup_printf` runs unguarded and `vmaSetAllocationName` sits outside the
-  debug-utils check.
-- **Small per-frame costs with FIXMEs already present** — `vk/display.c:862`
-  (string-compare uniform lookups per present), `vk/reports.c:60` (`g_malloc`
-  per report), `vk/display.c:141` (PVIDEO overlay re-uploaded every frame).
+- **Vulkan: batch texture uploads into the main command buffer** —
+  `vk/texture.c:553` still carries `// FIXME: Use nondraw`. The per-submission
+  fence removed the queue-wide drain, but each upload is still its own submit
+  and wait. Routing through `pgraph_vk_begin_nondraw_commands()` would batch
+  them, as `copy_zeta_surface_to_texture()` already does.
+- **Vulkan: partial PVIDEO uploads** — `vk/display.c` still converts and
+  uploads the whole overlay each frame. The per-frame image recreation is
+  fixed, but the FIXME about uploading less still stands. For actual video
+  playback the content changes every frame anyway, so this is narrow.
+- **OpenGL: consider a UBO for shader uniforms** — `gl/shaders.c` notes this,
+  to align with the Vulkan renderer. Per-uniform dirty tracking took most of
+  the cost out; a UBO would mainly cut call count further.
 
 ### NV2A core
 
@@ -399,3 +444,12 @@ core. That is enough to exercise startup and the UI, not to benchmark.
   exposing build/run/benchmark/compare/counter/log tools, so the iterate loop can
   be driven directly. Protocol handshake, tool listing and every tool exercised
   locally except the ones that need bootable media.
+- **2026-08-14 (round two)** — Worked through the GL and Vulkan renderer
+  backlogs. Landed seven GL changes and five Vulkan changes across six commits,
+  each compiled and the result smoke-tested headless. Found and fixed a bug not
+  in the original audit: the Vulkan PVIDEO overlay image, view and sampler were
+  being destroyed and recreated every frame because the dimension fields guarding
+  reuse were never assigned. Three large items (Vulkan sampler/texture cache
+  split, Vulkan frames in flight, GL flip `glFinish`) were deliberately left
+  alone with reasoning recorded above; two more were judged not worth the
+  change. Still no performance measurements — no guest available.
