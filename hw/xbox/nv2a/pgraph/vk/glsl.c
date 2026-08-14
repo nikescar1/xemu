@@ -17,6 +17,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "qemu/fast-hash.h"
 #include "ui/xemu-settings.h"
 #include "renderer.h"
 
@@ -140,9 +141,77 @@ void pgraph_vk_finalize_glsl_compiler(void)
     glslang_finalize_process();
 }
 
+/*
+ * Disk cache for compiled SPIR-V.
+ *
+ * The pipeline cache added alongside this covers driver-side pipeline
+ * compilation, but glslang still had to translate GLSL to SPIR-V for every
+ * shader in every session.
+ *
+ * The cache key is a hash of the exact input to the compiler: the stage and
+ * the full source text. Identical input produces identical output, so unlike a
+ * key derived from emulator state this cannot go stale in a way that yields the
+ * wrong shader. The version constant covers the compiler settings below, and
+ * must be bumped if any of them change or if the bundled glslang is updated.
+ */
+#define SPV_CACHE_VERSION 1
+
+static char *spv_cache_path(glslang_stage_t stage, const char *glsl_source)
+{
+    uint64_t hash = fast_hash((const uint8_t *)glsl_source,
+                              strlen(glsl_source));
+    return g_strdup_printf("%svk_spv_cache/%d-%d-%016" PRIx64 ".spv",
+                           xemu_settings_get_base_path(), SPV_CACHE_VERSION,
+                           (int)stage, hash);
+}
+
+static GByteArray *spv_cache_load(const char *path)
+{
+    gchar *contents = NULL;
+    gsize length = 0;
+
+    if (!g_file_get_contents(path, &contents, &length, NULL)) {
+        return NULL;
+    }
+    if (length == 0 || length % sizeof(uint32_t)) {
+        g_free(contents);
+        return NULL; /* Not a plausible SPIR-V module. */
+    }
+
+    GByteArray *spv = g_byte_array_sized_new(length);
+    g_byte_array_append(spv, (const guint8 *)contents, length);
+    g_free(contents);
+    return spv;
+}
+
+static void spv_cache_store(const char *path, GByteArray *spv)
+{
+    g_autofree char *dir = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(dir, 0755) != 0) {
+        return;
+    }
+    /* Best effort: a failed cache write must never break shader compilation. */
+    g_file_set_contents(path, (const gchar *)spv->data, spv->len, NULL);
+}
+
 GByteArray *pgraph_vk_compile_glsl_to_spv(glslang_stage_t stage,
                                           const char *glsl_source)
 {
+    g_autofree char *cache_path = NULL;
+
+    /*
+     * debug_shaders changes the generated SPIR-V (optimizer disabled, debug
+     * info and source embedded), so those builds must not share cache entries
+     * with normal ones. Simplest correct answer is to not cache at all then.
+     */
+    if (g_config.perf.cache_shaders && !g_config.display.vulkan.debug_shaders) {
+        cache_path = spv_cache_path(stage, glsl_source);
+        GByteArray *cached = spv_cache_load(cache_path);
+        if (cached) {
+            return cached;
+        }
+    }
+
     const glslang_input_t input = {
         .language = GLSLANG_SOURCE_GLSL,
         .stage = stage,
@@ -239,7 +308,13 @@ GByteArray *pgraph_vk_compile_glsl_to_spv(glslang_stage_t stage,
     glslang_program_delete(program);
     glslang_shader_delete(shader);
 
-    return g_byte_array_new_take(data, num_program_bytes);
+    GByteArray *spv = g_byte_array_new_take(data, num_program_bytes);
+
+    if (cache_path) {
+        spv_cache_store(cache_path, spv);
+    }
+
+    return spv;
 }
 
 VkShaderModule pgraph_vk_create_shader_module_from_spv(PGRAPHVkState *r, GByteArray *spv)
