@@ -183,9 +183,13 @@ static void apply_texture_parameters(PGRAPHGLState *r,
         needs_border_color = needs_border_color || binding->addrp == NV_PGRAPH_TEXADDRESS0_ADDRU_BORDER;
     }
 
-    if (r->supported_extensions.texture_filter_anisotropic) {
+    if (r->supported_extensions.texture_filter_anisotropic &&
+        (!binding->max_anisotropy_set ||
+         binding->max_anisotropy != max_anisotropy)) {
         glTexParameterf(binding->gl_target, GL_TEXTURE_MAX_ANISOTROPY_EXT,
                         max_anisotropy);
+        binding->max_anisotropy = max_anisotropy;
+        binding->max_anisotropy_set = true;
     }
 
     if (!is_bordered && needs_border_color) {

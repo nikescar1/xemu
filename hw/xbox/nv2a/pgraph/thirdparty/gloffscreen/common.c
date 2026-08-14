@@ -39,32 +39,48 @@ void glo_readpixels(GLenum gl_format, GLenum gl_type,
     /* TODO: weird strides */
     assert(stride % bytes_per_pixel == 0);
 
-    /* Save guest processes GL state before we ReadPixels() */
-    int rl, pa;
-    glGetIntegerv(GL_PACK_ROW_LENGTH, &rl);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &pa);
+    /*
+     * This function is the only thing that touches pack state in the NV2A
+     * render context, so restore the GL defaults afterwards rather than
+     * querying the previous values first. glGetIntegerv is a synchronization
+     * hazard on some drivers and this runs on every surface download.
+     */
     glPixelStorei(GL_PACK_ROW_LENGTH, stride / bytes_per_pixel);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
     glReadPixels(0, 0, width, height, gl_format, gl_type, data);
 
     if (vflip) {
+        /*
+         * Row scratch buffer, grown as needed and reused across calls. A
+         * static is safe here: GL entry points require a current context, and
+         * a context is current on one thread at a time, so callers of this
+         * function are already serialized.
+         */
+        static GLubyte *tmp;
+        static size_t tmp_size;
+        size_t row_bytes = (size_t)width * bytes_per_pixel;
+
+        if (row_bytes > tmp_size) {
+            tmp = (GLubyte *)realloc(tmp, row_bytes);
+            assert(tmp != NULL);
+            tmp_size = row_bytes;
+        }
+
         GLubyte *b = (GLubyte *) data;
         GLubyte *c = &((GLubyte *) data)[stride * (height - 1)];
-        GLubyte *tmp = (GLubyte *) malloc(width * bytes_per_pixel);
-            for (int irow = 0; irow < height / 2; irow++) {
-            memcpy(tmp, b, width * bytes_per_pixel);
-            memcpy(b, c, width * bytes_per_pixel);
-            memcpy(c, tmp, width * bytes_per_pixel);
+        for (int irow = 0; irow < height / 2; irow++) {
+            memcpy(tmp, b, row_bytes);
+            memcpy(b, c, row_bytes);
+            memcpy(c, tmp, row_bytes);
             b += stride;
             c -= stride;
         }
-        free(tmp);
     }
 
-    /* Restore GL state */
-    glPixelStorei(GL_PACK_ROW_LENGTH, rl);
-    glPixelStorei(GL_PACK_ALIGNMENT, pa);
+    /* Restore GL defaults */
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
 }
 
 bool glo_check_extension(const char* ext_name)

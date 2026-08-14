@@ -684,6 +684,7 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
                                        uint8_t *pixels)
 {
     PGRAPHState *pg = &d->pgraph;
+    PGRAPHGLState *r = pg->gl_renderer_state;
 
     swizzle &= surface->swizzle;
     downscale &= (pg->surface_scale_factor != 1);
@@ -715,11 +716,14 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
 
     uint8_t *swizzle_buf = pixels;
     if (swizzle) {
-        /* FIXME: Allocate big buffer up front and re-alloc if necessary.
-         * FIXME: Consider swizzle in shader
-         */
+        /* FIXME: Consider swizzle in shader */
         assert(pg->surface_scale_factor == 1 || downscale);
-        swizzle_buf = (uint8_t *)g_malloc(surface->size);
+        if (surface->size > r->surface_swizzle_buf_size) {
+            r->surface_swizzle_buf =
+                (uint8_t *)g_realloc(r->surface_swizzle_buf, surface->size);
+            r->surface_swizzle_buf_size = surface->size;
+        }
+        swizzle_buf = r->surface_swizzle_buf;
         gl_read_buf = swizzle_buf;
     }
 
@@ -753,7 +757,6 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
     if (swizzle) {
         swizzle_rect(swizzle_buf, surface->width, surface->height, pixels,
                      surface->pitch, surface->fmt.bytes_per_pixel);
-        g_free(swizzle_buf);
     }
 
     /* Re-bind original framebuffer target */
@@ -882,6 +885,7 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
                  surface->fmt.bytes_per_pixel);
 
     PGRAPHState *pg = &d->pgraph;
+    PGRAPHGLState *r = pg->gl_renderer_state;
 
     surface->upload_pending = false;
     surface->draw_time = pg->draw_time;
@@ -906,7 +910,12 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
     uint8_t *buf = data + surface->vram_addr;
 
     if (surface->swizzle) {
-        buf = (uint8_t*)g_malloc(surface->size);
+        if (surface->size > r->surface_swizzle_buf_size) {
+            r->surface_swizzle_buf =
+                (uint8_t *)g_realloc(r->surface_swizzle_buf, surface->size);
+            r->surface_swizzle_buf_size = surface->size;
+        }
+        buf = r->surface_swizzle_buf;
         unswizzle_rect(data + surface->vram_addr,
                        surface->width, surface->height,
                        buf,
@@ -921,7 +930,13 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
     unsigned int optimal_pitch = surface->width * surface->fmt.bytes_per_pixel;
 
     if (surface->pitch != optimal_pitch) {
-        optimal_buf = (uint8_t *)g_malloc(surface->height * optimal_pitch);
+        size_t needed = (size_t)surface->height * optimal_pitch;
+        if (needed > r->surface_pitch_buf_size) {
+            r->surface_pitch_buf =
+                (uint8_t *)g_realloc(r->surface_pitch_buf, needed);
+            r->surface_pitch_buf_size = needed;
+        }
+        optimal_buf = r->surface_pitch_buf;
 
         uint8_t *src = buf;
         uint8_t *dst = optimal_buf;
@@ -947,8 +962,10 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
                             d->pgraph.surface_scale_factor);
     }
 
-    int prev_unpack_alignment;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_alignment);
+    /*
+     * Nothing else in the render context changes unpack alignment, so set what
+     * is needed and restore the GL default rather than querying first.
+     */
     if (unlikely((width * surface->fmt.bytes_per_pixel) % 4 != 0)) {
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     } else {
@@ -956,16 +973,25 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
     }
 
     glBindTexture(GL_TEXTURE_2D, surface->gl_buffer);
-    glTexImage2D(GL_TEXTURE_2D, 0, surface->fmt.gl_internal_format, width,
-                 height, 0, surface->fmt.gl_format, surface->fmt.gl_type,
-                 gl_read_buf);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
-    if (optimal_buf != buf) {
-        g_free(optimal_buf);
+    if (surface->gl_alloc_width == width &&
+        surface->gl_alloc_height == height) {
+        /*
+         * Storage already exists at exactly these dimensions, so update it in
+         * place. glTexImage2D would respecify the texture and orphan the old
+         * allocation on every upload, and this runs at least once per
+         * displayed frame plus on every render target switch.
+         */
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height,
+                        surface->fmt.gl_format, surface->fmt.gl_type,
+                        gl_read_buf);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, surface->fmt.gl_internal_format, width,
+                     height, 0, surface->fmt.gl_format, surface->fmt.gl_type,
+                     gl_read_buf);
+        surface->gl_alloc_width = width;
+        surface->gl_alloc_height = height;
     }
-    if (surface->swizzle) {
-        g_free(buf);
-    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
     // Rebind previous framebuffer binding
     glBindTexture(GL_TEXTURE_2D, last_texture_binding);
@@ -1228,6 +1254,8 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
             glTexImage2D(GL_TEXTURE_2D, 0, entry.fmt.gl_internal_format, width,
                          height, 0, entry.fmt.gl_format, entry.fmt.gl_type,
                          NULL);
+            entry.gl_alloc_width = width;
+            entry.gl_alloc_height = height;
             found = surface_put(d, entry.vram_addr, &entry);
 
             /* FIXME: Refactor */
@@ -1453,6 +1481,13 @@ void pgraph_gl_finalize_surfaces(PGRAPHState *pg)
     flush_surfaces(d);
     glDeleteFramebuffers(1, &r->gl_framebuffer);
     r->gl_framebuffer = 0;
+
+    g_free(r->surface_swizzle_buf);
+    r->surface_swizzle_buf = NULL;
+    r->surface_swizzle_buf_size = 0;
+    g_free(r->surface_pitch_buf);
+    r->surface_pitch_buf = NULL;
+    r->surface_pitch_buf_size = 0;
 
     finalize_render_to_texture(pg);
 }
